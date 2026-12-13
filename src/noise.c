@@ -13,7 +13,13 @@
 static ti_var_t h[1];
 static const uint8_t *meta;
 static uint8_t colors[32];
-static uint32_t cached_palette_hash;
+/* Palette change detector: a Fletcher-style pair of 24-bit sums (48 bits).
+ * 24-bit `unsigned` is native on the eZ80 and these are plain adds, so the
+ * 256-entry scan costs a few thousand cycles. The earlier shift/xor/multiply
+ * mixes each compiled to ~5 software helper calls per entry and ran on every
+ * noise frame. The running sum makes the digest position-sensitive, so
+ * swapped or shifted entries still change it. */
+static unsigned cached_palette_hash_a, cached_palette_hash_b;
 static bool palette_valid;
 /* Proven over all 65535 nonzero LFSR starting states: <=4988 selected
  * blocks in 19200 draws with coverage<=4. Four original bytes/block. */
@@ -76,17 +82,42 @@ static bool tiles_ready;
 static bool mask_cached;
 static uint8_t amort_slot;
 static bool frame_ready;
-static uint16_t xorshift_state = 0xACE1u;
+static uint8_t xorshift_hi = 0xACu;
+static uint8_t xorshift_lo = 0xE1u;
 
+/* Exact 8-bit implementation of the 16-bit xorshift(7, 9, 8) PRNG.
+ * Avoids 6 calls per invocation to CEdev's 16-bit software shift/xor helpers
+ * (__sshl/__sshru/__sxor) while producing the identical 65535-state cycle. */
 static uint16_t noise_xorshift16(void) {
-    uint16_t x = xorshift_state;
-    x ^= (uint16_t)(x << 7);
-    x ^= (uint16_t)(x >> 9);
-    x ^= (uint16_t)(x << 8);
-    if (!x) x = 0xACE1u;
-    xorshift_state = x;
-    return x;
+    uint8_t hi = xorshift_hi;
+    uint8_t lo = xorshift_lo;
+    hi ^= (uint8_t)((lo >> 1) | ((hi & 1u) << 7));
+    lo ^= (uint8_t)((lo & 1u) << 7);
+    lo ^= (uint8_t)(hi >> 1);
+    hi ^= lo;
+    if ((hi | lo) == 0u) {
+        hi = 0xACu;
+        lo = 0xE1u;
+    }
+    xorshift_hi = hi;
+    xorshift_lo = lo;
+    return (uint16_t)(((uint16_t)hi << 8) | lo);
 }
+
+static const unsigned noise_row_off[NOISE_CELL_ROWS] = {
+        0u,  6400u, 12800u, 19200u, 25600u, 32000u,
+    38400u, 44800u, 51200u, 57600u, 64000u, 70400u,
+};
+static const uint16_t noise_col_off[NOISE_CELL_COLS] = {
+      0u,  20u,  40u,  60u,  80u, 100u, 120u, 140u,
+    160u, 180u, 200u, 220u, 240u, 260u, 280u, 300u,
+};
+static const uint16_t noise_tile_off[NOISE_TILES] = {
+    0u, 25u, 50u, 75u, 100u, 125u, 150u, 175u,
+};
+
+#undef noise_tile_ptr
+#define noise_tile_ptr(t)   ((uint16_t *)(undo + NOISE_OFF_TILES) + noise_tile_off[(uint8_t)(t)])
 
 static __attribute__((noinline)) void noise_build_tile(uint8_t t) {
     /* Pick NOISE_TILE_MAX distinct 2x2 blocks inside a 10x10 block cell (20x20 px).
@@ -115,9 +146,7 @@ static void noise_ensure_tiles(void) {
 }
 
 static uint8_t *noise_cell_ptr(uint8_t *fb, uint8_t cell) {
-    uint8_t cy = (uint8_t)(cell >> 4);
-    uint8_t cx = (uint8_t)(cell & 15u);
-    return fb + (size_t)cy * (20u * 320u) + (size_t)cx * 20u;
+    return fb + noise_row_off[(uint8_t)(cell >> 4)] + noise_col_off[(uint8_t)(cell & 15u)];
 }
 #endif
 
@@ -127,11 +156,12 @@ void noise_restore(void){
     if (undo && undo_buffer) {
         uint8_t *cc = noise_cell_cnt();
         uint8_t *ct = noise_cell_tile();
-        for (uint8_t c = 0; c < NOISE_CELLS; c++) {
+        uint8_t *cu = undo;
+        for (uint8_t c = 0; c < NOISE_CELLS; c++, cu += NOISE_CELL_UNDO) {
             uint8_t cnt = cc[c];
             if (!cnt) continue;
             noise_tile_restore_cell(noise_cell_ptr(undo_buffer, c),
-                                    undo + (size_t)c * NOISE_CELL_UNDO,
+                                    cu,
                                     noise_tile_ptr(ct[c]), cnt);
             cc[c] = 0;
         }
@@ -160,12 +190,71 @@ void noise_release(void){
 }
 
 
+/* Nearest-to-gray palette search used to build `colors[]`.
+ *
+ * Channels are 5 bits, so each per-channel distance is 0..31 and its square
+ * comes from a 32-entry table instead of three software 24-bit multiplies per
+ * palette entry. Tie-breaking is unchanged: ascending index, strict `<`, so the
+ * result is identical to the original squared-distance loop. */
+static const uint16_t noise_sq[32] = {
+      0,   1,   4,   9,  16,  25,  36,  49,  64,  81, 100, 121, 144, 169, 196, 225,
+    256, 289, 324, 361, 400, 441, 484, 529, 576, 625, 676, 729, 784, 841, 900, 961,
+};
+
+static __attribute__((noinline)) uint8_t noise_nearest_gray(const uint16_t *pal, unsigned target)
+{
+    unsigned best = 65535u;
+    uint8_t found = 0;
+    const int t = (int)target;
+    for (unsigned i = 0; i < 256; i++) {
+        const unsigned p = pal[i];
+        int dr = (int)((p >> 10) & 31u) - t;
+        int dg = (int)((p >> 5) & 31u) - t;
+        int db = (int)(p & 31u) - t;
+        if (dr < 0) dr = -dr;
+        if (dg < 0) dg = -dg;
+        if (db < 0) db = -db;
+        const unsigned d = (unsigned)noise_sq[dr] + noise_sq[dg] + noise_sq[db];
+        if (d < best) {
+            best = d;
+            found = (uint8_t)i;
+        }
+    }
+    return found;
+}
+
+#ifdef DDLC_VERIFY_NOISE
+/* Self-check build: the original multiply-based search, kept verbatim as the
+ * reference, plus counters a harness can read out of emulator RAM. */
+__attribute__((used)) volatile uint24_t ddlc_vn_recalc;   /* palette changes seen */
+__attribute__((used)) volatile uint24_t ddlc_vn_checks;   /* tables compared      */
+__attribute__((used)) volatile uint24_t ddlc_vn_fail;     /* tables that differed */
+__attribute__((used)) volatile uint24_t ddlc_vn_hits;     /* digest said unchanged */
+__attribute__((used)) volatile uint24_t ddlc_vn_stale;    /* ...but the palette HAD changed */
+static uint16_t ddlc_vn_shadow[256];                      /* last palette the digest accepted */
+
+static __attribute__((noinline)) void noise_quantize_ref(const uint16_t *pal, uint8_t *out)
+{
+    for (unsigned k = 0; k < 32; k++) {
+        unsigned target = k < 16 ? 0 : 31 - (k - 16) * 23 / 15;
+        unsigned best = 65535;
+        for (unsigned i = 0; i < 256; i++) {
+            unsigned p = pal[i], r = (p >> 10) & 31, g = (p >> 5) & 31, bl = p & 31;
+            int dr = (int)r - target, dg = (int)g - target, db = (int)bl - target;
+            unsigned d = dr * dr + dg * dg + db * db;
+            if (d < best) { best = d; out[k] = (uint8_t)i; }
+        }
+    }
+}
+#endif
+
 void noise_end(void) {
     unsigned i; for(i=0;i<1;i++) { if(h[i]) ti_Close(h[i]); h[i]=0; }
     meta=0;
 }
 bool noise_begin(uint8_t scene) {
     unsigned i,k;
+    (void)i;
     noise_end();
 #ifndef NOISE_HOST_GOLDEN
     if (!undo) {
@@ -196,27 +285,45 @@ bool noise_begin(uint8_t scene) {
 #else
     const uint16_t *pal = gfx_palette;
 #endif
-    uint32_t hash = 0;
+    unsigned ha = 0, hb = 0;
     for (unsigned p = 0; p < 256; p++) {
-        hash = ((hash << 5) - hash) ^ pal[p];
+        ha += pal[p];      /* max 256*65535 < 2^24: no wrap */
+        hb += ha;          /* position-weighted running sum  */
     }
-    if (palette_valid && hash == cached_palette_hash) return true;
-    cached_palette_hash = hash;
+    if (palette_valid && ha == cached_palette_hash_a && hb == cached_palette_hash_b) {
+#ifdef DDLC_VERIFY_NOISE
+        ddlc_vn_hits++;
+        if (memcmp(ddlc_vn_shadow, pal, sizeof(ddlc_vn_shadow)) != 0) ddlc_vn_stale++;
+#endif
+        return true;
+    }
+    cached_palette_hash_a = ha;
+    cached_palette_hash_b = hb;
     palette_valid=true;
-    for(k=0;k<32;k++) {
-        unsigned target = k<16?0:31-(k-16)*23/15;
-        unsigned best=65535;
-        for(i=0;i<256;i++) {
-            unsigned p=pal[i],r=(p>>10)&31,g=(p>>5)&31,bl=p&31;
-            int dr=(int)r-target,dg=(int)g-target,db=(int)bl-target;
-            unsigned d=dr*dr+dg*dg+db*db;
-            if(d<best){best=d;colors[k]=i;}
-        }
+#ifdef DDLC_VERIFY_NOISE
+    memcpy(ddlc_vn_shadow, pal, sizeof(ddlc_vn_shadow));
+    ddlc_vn_recalc++;
+#endif
+    colors[0] = noise_nearest_gray(pal, 0);
+    for (k = 1; k < 16; k++) colors[k] = colors[0];   /* identical target: identical search */
+    for (k = 16; k < 32; k++) {
+        colors[k] = noise_nearest_gray(pal, 31 - (k - 16) * 23 / 15);
     }
+#ifdef DDLC_VERIFY_NOISE
+    {
+        uint8_t ref[32];
+        noise_quantize_ref(pal, ref);
+        ddlc_vn_checks++;
+        if (memcmp(ref, colors, sizeof(ref)) != 0) ddlc_vn_fail++;
+    }
+#endif
     return true;
 }
 static void noise_frame_rows(unsigned elapsed_ms,unsigned frame_rows) {
-    unsigned coverage=elapsed_ms>=3000?4u:(uint32_t)elapsed_ms*4u/3000u;
+    unsigned coverage = elapsed_ms >= 3000u ? 4u
+                      : elapsed_ms >= 2250u ? 3u
+                      : elapsed_ms >= 1500u ? 2u
+                      : elapsed_ms >=  750u ? 1u : 0u;
 #ifndef NOISE_HOST_GOLDEN
     if(!coverage){ noise_restore(); frame_ready = true; return; }
     if(!undo){ frame_ready = true; return; }
@@ -237,10 +344,11 @@ static void noise_frame_rows(unsigned elapsed_ms,unsigned frame_rows) {
     }
     /* If shrinking from 240 -> 180 rows, restore bottom dialogue cells cleanly. */
     if (undo_size && active_cells < NOISE_CELLS) {
-        for (uint8_t c = active_cells; c < NOISE_CELLS; c++) {
+        uint8_t *cu = undo + (size_t)active_cells * NOISE_CELL_UNDO;
+        for (uint8_t c = active_cells; c < NOISE_CELLS; c++, cu += NOISE_CELL_UNDO) {
             if (!cc[c]) continue;
             noise_tile_restore_cell(noise_cell_ptr(fb, c),
-                                    undo + (size_t)c * NOISE_CELL_UNDO,
+                                    cu,
                                     noise_tile_ptr(ct[c]), cc[c]);
             cc[c] = 0;
         }
@@ -260,15 +368,15 @@ static void noise_frame_rows(unsigned elapsed_ms,unsigned frame_rows) {
      * off-screen back buffer. Only mark frame_ready on the 5th slice (slot == 4)
      * so the caller swaps the completed frame atomically with gfx_SwapDraw(). */
     uint8_t slot = amort_slot;
-    for (uint8_t c = slot; c < active_cells; c += NOISE_AMORT_SLOTS) {
+    uint8_t *cu = undo + (size_t)slot * NOISE_CELL_UNDO;
+    for (uint8_t c = slot; c < active_cells; c += NOISE_AMORT_SLOTS, cu += NOISE_AMORT_SLOTS * NOISE_CELL_UNDO) {
         uint8_t *cfb = noise_cell_ptr(fb, c);
-        uint8_t *cu  = undo + (size_t)c * NOISE_CELL_UNDO;
         if (cc[c]) {
             noise_tile_restore_cell(cfb, cu, noise_tile_ptr(ct[c]), cc[c]);
         }
-        uint8_t t = (uint8_t)(noise_xorshift16() & (NOISE_TILES - 1u));
+        uint8_t t = (uint8_t)noise_xorshift16() & (NOISE_TILES - 1u);
         if (cc[c] && t == ct[c]) {
-            t = (uint8_t)((t + 1u) & (NOISE_TILES - 1u));
+            t = (uint8_t)(t + 1u) & (NOISE_TILES - 1u);
         }
         uint8_t mv = mc[c];
         noise_tile_draw_cell(cfb, cu, noise_tile_ptr(t), cnt,

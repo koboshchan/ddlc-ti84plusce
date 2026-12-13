@@ -16,12 +16,12 @@ Orchestrated end-to-end by `make bundle GAME_DIR=/path/to/DDLC-1.1.1-pc/game` (o
 | [image_resolve.py](image_resolve.py) | Resolves Ren'Py `image` / `Show` / `Scene` definitions into pre-cropped sprites, layered CGs, stickers, and UI art (`build/manifest.json`). |
 | [convert_images.py](convert_images.py) | Generates `build/convimg.yaml` and runs `convimg` to quantize and ZX0-compress game graphics. |
 | [ttf_to_convfont.py](ttf_to_convfont.py) & [convert_fonts.py](convert_fonts.py) | Rasterizes `Aller_Rg.ttf` and `RifficFree-Bold.ttf` (plus cardinal outline masks) into the `DFONTS` `fontlibc` pack. |
-| [ch5_motion_assets.py](ch5_motion_assets.py), [ch5_fg16_lut.py](ch5_fg16_lut.py), [ch5_blend_luts.py](ch5_blend_luts.py) | Builds ZX0-compressed 8-row motion bands (`DMOT0..3`), palette maps (`DMOTPAL`, `DMOTRGB`), and foreground blend LUTs (`DLUTQ`) for Chapter 5. |
+| [ch5_motion_assets.py](ch5_motion_assets.py), [ch5_fg16_lut.py](ch5_fg16_lut.py), [ch5_blend_luts.py](ch5_blend_luts.py) | Builds hybrid raw + ZX0 8-row motion bands (`DMOT0..3`, `DMT2`), palette maps (`DMOTPAL`, `DMOTRGB`), and foreground blend LUTs (`DLUTQ`) for Chapter 5. |
 | [export_cgpack.py](export_cgpack.py) | Exports full-resolution (320x180) CG binaries and optional timed sequences to `build/cgpack/` for FAT32 USB streaming (`src/cgpack.c`). |
 | [balanced_convbin.py](balanced_convbin.py) & [loader/](loader/) | Wraps `convbin` during `make` to split the engine across `DDLC0`/`DDLC1` and inject a CRC-32 preflight guard (`loader/integrity.s`) into `DDLC.8xp`. |
 | [audit_ti_payloads.py](audit_ti_payloads.py) | Verifies `.8xp`/`.8xv`/`.b84` headers, checksums, 64 KB variable caps, and split-engine integrity. |
 | [_cedev.py](_cedev.py) | Shared cross-platform locator for CEdev toolchain binaries (`$CEDEV`, `cedev-config`, `PATH`, `~/CEdev`, `/opt/CEdev`). |
-| [poem_catalog.json](poem_catalog.json) | Metadata/layout catalog packaged into `DPOEMT`. |
+| (extracted at import) | `DPOEMT` poem text is read from your own game's `poems.rpyc` by `import_game.py`; nothing is stored in the repo. |
 
 ## Standalone Verification & Dev Utilities
 

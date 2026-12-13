@@ -37,6 +37,49 @@ static uint8_t last_scene = 255;
 static clock_t started;
 static clock_t layer_start[8];
 static uint8_t previous_mode[8] = {255, 255, 255, 255, 255, 255, 255, 255};
+#ifdef __TICE__
+/* Immutable on-calc Flash caches for DMOT0..3: band-0 validation status and
+ * per-row opacity (no pixel == 255) for layers 0..1. Never enabled on host so
+ * adversarial tests that mutate mock layer buffers between calls re-scan. */
+static uint8_t ch5_validated_layers;
+static uint8_t ch5_bg_row_checked[2][23];
+static uint8_t ch5_bg_row_solid[2][23];
+
+static bool ch5_bg_row_solid_check(uint8_t layer, uint8_t r, const uint8_t *row) {
+    uint8_t bi = (uint8_t)(r >> 3);
+    uint8_t bm = (uint8_t)(1u << (r & 7u));
+    if (!(ch5_bg_row_checked[layer][bi] & bm)) {
+        if (!memchr(row, 255, 320)) {
+            ch5_bg_row_solid[layer][bi] |= bm;
+        }
+        ch5_bg_row_checked[layer][bi] |= bm;
+    }
+    return (ch5_bg_row_solid[layer][bi] & bm) != 0;
+}
+
+static bool ch5_bg_range_known_solid(uint8_t layer, int16_t rmin, int16_t rmax) {
+    for (int16_t r = rmin; r <= rmax; r++) {
+        uint8_t ur = (uint8_t)r;
+        uint8_t bi = (uint8_t)(ur >> 3);
+        uint8_t bm = (uint8_t)(1u << (ur & 7u));
+        if (!(ch5_bg_row_checked[layer][bi] & bm) ||
+            !(ch5_bg_row_solid[layer][bi] & bm)) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
+static inline bool row_dup_get(const uint8_t *rd, uint8_t y) {
+    return (rd[(uint8_t)(y >> 3)] & (uint8_t)(1u << (y & 7u))) != 0;
+}
+static inline void row_dup_set(uint8_t *rd, uint8_t y) {
+    rd[(uint8_t)(y >> 3)] |= (uint8_t)(1u << (y & 7u));
+}
+static inline void row_dup_clr(uint8_t *rd, uint8_t y) {
+    rd[(uint8_t)(y >> 3)] &= (uint8_t)~(1u << (y & 7u));
+}
 
 static __attribute__((noinline)) unsigned ch5_ticks_to_ms(clock_t dt) {
     uint32_t ticks = (uint32_t)dt;
@@ -64,12 +107,16 @@ static void motion_axis_map(int16_t *map, unsigned count, int32_t origin, uint32
         memset(map, 255, count * sizeof *map);
         if (begin < end) {
             int source = (int)(start + (factor == 1 ? begin : ((begin + parity) >> 1)));
+            int16_t *mp = map + begin;
+            int16_t *me = map + end;
             if (factor == 1) {
-                for (unsigned j = begin; j < end; j++) map[j] = (int16_t)source++;
+                while (mp < me) *mp++ = (int16_t)source++;
             } else {
-                for (unsigned j = begin; j < end; j++) {
-                    map[j] = (int16_t)source;
-                    if ((j + parity) & 1u) source++;
+                uint8_t step = (uint8_t)(((uint8_t)begin + parity) & 1u);
+                while (mp < me) {
+                    *mp++ = (int16_t)source;
+                    source += step;
+                    step ^= 1u;
                 }
             }
         }
@@ -93,7 +140,7 @@ static __attribute__((noinline)) bool draw_fused_bg(uint8_t *table, uint8_t *pag
                           int16_t *xmap, int16_t *ymap,
                           const uint8_t *record, const uint8_t *qdata,
                           const uint8_t *quant_groups, uint8_t *first_layer,
-                          bool solid_bg0_window) {
+                          bool solid_bg0_window, uint8_t *row_dup) {
     uint8_t bg_idx = *first_layer;
     unsigned ms0 = ch5_ticks_to_ms(clock() - layer_start[bg_idx]);
     unsigned ms1 = ch5_ticks_to_ms(clock() - layer_start[bg_idx + 1]);
@@ -125,8 +172,12 @@ static __attribute__((noinline)) bool draw_fused_bg(uint8_t *table, uint8_t *pag
 
     /* Pack bg0 & bg1 active crops inside resident (30720 B) when safe so neither
      * DMOT0 nor DMOT1 band cache thrashes or double-decodes between preflight and draw.
-     * y0_min >= 25 guarantees packed dst ends strictly before resident source row offset. */
+     * Skip packing if both layers are already raw zero-copy Flash ("DMT2"). */
     bool packed = resident != NULL &&
+#ifdef __TICE__
+                  !(ch5_band_range_is_raw(0, (uint16_t)y0_min, (uint16_t)y0_max) &&
+                    ch5_band_range_is_raw(1, (uint16_t)y1_min, (uint16_t)y1_max)) &&
+#endif
                   y0_min >= 25 && y0_max < 120 && y0_min <= y0_max &&
                   y1_min <= y1_max &&
                   (size_t)h0 * w0 + (size_t)h1 * w1 <= 30720u;
@@ -135,34 +186,78 @@ static __attribute__((noinline)) bool draw_fused_bg(uint8_t *table, uint8_t *pag
                         x0_min >= 31 && x0_max <= 191;
 
     if (packed) {
-        for (int16_t r0 = y0_min; r0 <= y0_max; r0++) {
+        uint8_t *dst0 = resident;
+        for (int16_t r0 = y0_min; r0 <= y0_max; r0++, dst0 += w0) {
             const uint8_t *src = ch5_band_row(0, (uint16_t)r0);
             if (!src) {
                 ch5_band_invalidate();
                 return false;
             }
+#ifdef __TICE__
+            if (!skip_r0_scan && !ch5_bg_row_solid_check(0, (uint8_t)r0, src) &&
+                memchr(src + x0_min, 255, w0)) {
+                ch5_band_invalidate();
+                return true;
+            }
+#else
             if (!skip_r0_scan && memchr(src + x0_min, 255, w0)) {
                 ch5_band_invalidate();
                 return true;
             }
-            memmove(resident + (size_t)(r0 - y0_min) * w0, src + x0_min, w0);
+#endif
+            memmove(dst0, src + x0_min, w0);
         }
         uint8_t *dst1 = resident + (size_t)h0 * w0;
-        for (int16_t r1 = y1_min; r1 <= y1_max; r1++) {
+        for (int16_t r1 = y1_min; r1 <= y1_max; r1++, dst1 += w1) {
             const uint8_t *src = ch5_band_row(1, (uint16_t)r1);
             if (!src) {
                 ch5_band_invalidate();
                 return false;
             }
+#ifdef __TICE__
+            if (!ch5_bg_row_solid_check(1, (uint8_t)r1, src) &&
+                memchr(src + x1_min, 255, w1)) {
+                ch5_band_invalidate();
+                return true;
+            }
+#else
             if (memchr(src + x1_min, 255, w1)) {
                 ch5_band_invalidate();
                 return true;
             }
-            memcpy(dst1 + (size_t)(r1 - y1_min) * w1, src + x1_min, w1);
+#endif
+            memcpy(dst1, src + x1_min, w1);
         }
         ch5_band_invalidate();
     } else {
-        /* Preflight both source windows. No partial fusion before fallback. */
+        /* Preflight both source windows. No partial fusion before fallback.
+         * On-calc DMOT0/DMOT1 are immutable Flash assets, so once a row has
+         * been scanned solid we skip re-decompressing it on later frames. */
+#ifdef __TICE__
+        bool r0_ok = skip_r0_scan || ch5_bg_range_known_solid(0, y0_min, y0_max);
+        bool r1_ok = ch5_bg_range_known_solid(1, y1_min, y1_max);
+        if (!r0_ok || !r1_ok) {
+            for (uint8_t k = 0; k < 180; k++) {
+                if (k && pair_y[k] == pair_y[k - 1] && ymap[k] == ymap[k - 1]) continue;
+                if (!r0_ok) {
+                    uint8_t ry0 = (uint8_t)pair_y[k];
+                    const uint8_t *r0 = ch5_band_row(0, ry0);
+                    if (!r0) return false;
+                    if (!ch5_bg_row_solid_check(0, ry0, r0) && memchr(r0 + x0_min, 255, w0)) {
+                        return true;
+                    }
+                }
+                if (!r1_ok) {
+                    uint8_t ry1 = (uint8_t)ymap[k];
+                    const uint8_t *r1 = ch5_band_row(1, ry1);
+                    if (!r1) return false;
+                    if (!ch5_bg_row_solid_check(1, ry1, r1) && memchr(r1 + x1_min, 255, w1)) {
+                        return true;
+                    }
+                }
+            }
+        }
+#else
         for (unsigned k = 0; k < 180; k++) {
             if (k && pair_y[k] == pair_y[k - 1] && ymap[k] == ymap[k - 1]) continue;
             const uint8_t *r0 = ch5_band_row(0, pair_y[k]);
@@ -173,6 +268,7 @@ static __attribute__((noinline)) bool draw_fused_bg(uint8_t *table, uint8_t *pag
                 return true;
             }
         }
+#endif
     }
 
     build_quant_pages(table, pages, qdata, quant_groups, b.alpha_q10);
@@ -182,12 +278,14 @@ static __attribute__((noinline)) bool draw_fused_bg(uint8_t *table, uint8_t *pag
         phase == 1 ? ch5_fused_bg_1 :
         phase == 2 ? ch5_fused_bg_2 : ch5_fused_bg_3;
     const uint8_t *base1 = resident + (size_t)h0 * w0;
-    for (unsigned k = 0; k < 180; k++) {
-        uint8_t *dst = (uint8_t *)gfx_vbuffer + k * 320;
+    uint8_t *dst = (uint8_t *)gfx_vbuffer;
+    for (uint8_t k = 0; k < 180; k++, dst += 320) {
         if (k && pair_y[k] == pair_y[k - 1] && ymap[k] == ymap[k - 1]) {
             memcpy(dst, dst - 320, 320);
+            row_dup_set(row_dup, k);
             continue;
         }
+        row_dup_clr(row_dup, k);
         const uint8_t *r0;
         const uint8_t *r1;
         if (packed) {
@@ -210,7 +308,9 @@ static __attribute__((noinline)) bool draw_motion_layer(uint8_t layer, uint8_t m
                               uint8_t *ramlut, uint8_t *pages,
                               int16_t *xmap, int16_t *ymap,
                               const uint8_t *qdata, const uint8_t *quant_groups,
-                              uint8_t fg_cache_layer, uint8_t *fg_row_bits) {
+                              uint8_t fg_cache_layer, uint8_t *fg_cache_buf,
+                              uint16_t fg_cache_base, uint16_t fg_cache_end,
+                              uint8_t *fg_row_bits, uint8_t *row_dup) {
     unsigned tw = layer < 2 ? 320 : 72;
     unsigned th = layer < 2 ? 180 : 263;
     unsigned layer_ms = ch5_ticks_to_ms(clock() - layer_start[i_slot]);
@@ -252,39 +352,64 @@ static __attribute__((noinline)) bool draw_motion_layer(uint8_t layer, uint8_t m
     int16_t prior_drawn_source = -1;
     const uint8_t *prior_row = NULL;
     bool prior_solid = false;
-    for (uint8_t y = 0; y < 180; y++) {
+    uint8_t *dst = (uint8_t *)gfx_vbuffer;
+    for (uint8_t y = 0; y < 180; y++, dst += 320) {
         if (ymap[y] < 0) {
+            if (y > 0 && ymap[y - 1] >= 0) {
+                row_dup_clr(row_dup, y);
+            }
             prior_drawn_source = -1;
             continue;
         }
+        /* Exact vertical dedup: if fb[y] already equaled fb[y-1] before this
+         * layer and this layer samples the exact same source row, the output
+         * span is guaranteed byte-identical to row y-1. */
+        if (y > 0 && ymap[y] == ymap[y - 1] && row_dup_get(row_dup, y)) {
+            memcpy(dst + first, dst - 320 + first, span);
+            prior_drawn_source = (opaque && prior_solid) ? ymap[y] : -1;
+            continue;
+        }
         const uint8_t *row;
+        uint16_t ry = (uint16_t)ymap[y];
+        bool use_fg_cache = (layer == fg_cache_layer && fg_cache_buf != NULL &&
+                             ry >= fg_cache_base && ry < fg_cache_end);
         if (ymap[y] == prior_source) {
             row = prior_row;
-        } else if (layer == fg_cache_layer &&
-                   ((fg_row_bits[(unsigned)ymap[y] >> 3] >> ((unsigned)ymap[y] & 7u)) & 1u)) {
-            row = resident + (size_t)ymap[y] * 72u;
+        } else if (use_fg_cache &&
+                   ((fg_row_bits[(uint8_t)((ry >= 256u) ? 32u : ((uint8_t)ry >> 3))] >> ((uint8_t)ry & 7u)) & 1u)) {
+            uint16_t dr = (uint16_t)(ry - fg_cache_base);
+            row = fg_cache_buf + (((size_t)dr << 6) + ((size_t)dr << 3));
         } else {
-            row = ch5_band_row(layer, ymap[y]);
+            row = ch5_band_row(layer, ry);
             if (!row) return false;
-            if (layer == fg_cache_layer) {
-                memcpy(resident + (size_t)ymap[y] * 72u, row, 72u);
-                fg_row_bits[(unsigned)ymap[y] >> 3] |= (uint8_t)(1u << ((unsigned)ymap[y] & 7u));
+            if (use_fg_cache) {
+                uint16_t dr = (uint16_t)(ry - fg_cache_base);
+                memcpy(fg_cache_buf + (((size_t)dr << 6) + ((size_t)dr << 3)), row, 72u);
+                fg_row_bits[(uint8_t)((ry >= 256u) ? 32u : ((uint8_t)ry >> 3))] |= (uint8_t)(1u << ((uint8_t)ry & 7u));
             }
         }
-        if (ymap[y] != prior_source) prior_solid = layer < 2 && !memchr(row,255,tw);
+        if (ymap[y] != prior_source) {
+#ifdef __TICE__
+            prior_solid = layer < 2 && ch5_bg_row_solid_check(layer, (uint8_t)ry, row);
+#else
+            prior_solid = layer < 2 && !memchr(row,255,tw);
+#endif
+        }
         prior_source = ymap[y];
         prior_row = row;
-        uint8_t *dst = (uint8_t *)gfx_vbuffer + y * 320;
         /* Never assume packaged backgrounds are opaque. Scan the decoded row;
          * unusual transparent assets retain the original guarded kernels. */
         if (opaque && prior_solid) {
             if (y > 0 && ymap[y] == prior_drawn_source) {
                 memcpy(dst + first, dst - 320 + first, span);
+                if (first == 0 && span == 320) row_dup_set(row_dup, y);
+                else row_dup_clr(row_dup, y);
                 continue;
             }
             if (linear) {
                 memcpy(dst + first, row + xmap[first], span);
                 prior_drawn_source = ymap[y];
+                row_dup_clr(row_dup, y);
                 continue;
             }
         }
@@ -324,6 +449,11 @@ static __attribute__((noinline)) bool draw_motion_layer(uint8_t layer, uint8_t m
             else ch5_motion_quant_fast(dst + first, row, xmap + first, span, pages, ramlut);
         }
         prior_drawn_source = (opaque && prior_solid) ? ymap[y] : -1;
+        if (y > 0 && opaque && prior_solid && first == 0 && span == 320 && ymap[y] == ymap[y - 1]) {
+            row_dup_set(row_dup, y);
+        } else {
+            row_dup_clr(row_dup, y);
+        }
     }
     return true;
 }
@@ -466,10 +596,14 @@ bool ch5_motion_draw(uint8_t scene) {
 #endif
 
     bool success = false;
-    resident = malloc(30720);
+    uint8_t *fg_cache_alloc = NULL;
+    uint8_t row_dup[23];
+    resident = NULL;
     ch5_band_begin();
 
-    /* Validate each distinct stream before modifying frame. Existing scene is fallback. */
+    /* Validate each distinct stream before modifying frame. Existing scene is fallback.
+     * On-calc DMOT0..3 are immutable Flash assets, so validate each once; raw "DMT2"
+     * layers open their zero-copy Flash view on first ch5_band_row() call in O(1). */
     uint8_t seen_layers = 0;
     for (i = 0; i < record[1]; i++) {
         uint8_t l = record[2 + i * 2];
@@ -477,9 +611,31 @@ bool ch5_motion_draw(uint8_t scene) {
             uint8_t bit = (uint8_t)(1u << l);
             if (seen_layers & bit) continue;
             seen_layers |= bit;
+#ifdef __TICE__
+            if (ch5_validated_layers & bit) {
+                /* Already-validated Flash asset: open view in O(1) without ZX0 band-0 decode. */
+                if (!ch5_band_open(l)) goto motion_done;
+                continue;
+            }
+#endif
         }
         if (!ch5_band_row(l, 0)) goto motion_done;
+#ifdef __TICE__
+        if (l < 8) {
+            ch5_validated_layers |= (uint8_t)(1u << l);
+        }
+#endif
     }
+
+    /* Resident caches bands 3..14 (rows 24..119) of layer 0. Skip the 30KB
+     * allocation when those bands are already stored raw in Flash (DMT2). */
+#ifdef __TICE__
+    if (!ch5_band_range_is_raw(0, 24u, 119u)) {
+        resident = malloc(30720);
+    }
+#else
+    resident = malloc(30720);
+#endif
 
     uint8_t first_layer = 0;
     bool solid_bg_skip = false;
@@ -525,21 +681,30 @@ bool ch5_motion_draw(uint8_t scene) {
     }
 
     /* Proven full-screen opaque mode-3 coverage overwrites every pixel. */
-    if (!solid_bg_skip) memset(gfx_vbuffer, 0, 320 * 180);
+    if (!solid_bg_skip) {
+        memset(gfx_vbuffer, 0, 320 * 180);
+        memset(row_dup, 0xFF, sizeof(row_dup));
+        row_dup[0] &= (uint8_t)~1u;
+    } else {
+        memset(row_dup, 0, sizeof(row_dup));
+    }
 
     /* Opt-in only for the actual adjacent background pair. Every other path
      * retains the existing compositor. Maps and transparency proved before writes. */
     if (solid_bg_skip && record[1] >= first_layer + 2 &&
         record[2 + first_layer * 2] == 0 && record[2 + (first_layer + 1) * 2] == 1) {
         if (!draw_fused_bg(table, pages, pair_x, pair_y, xmap, ymap,
-                           record, qdata, quant_groups, &first_layer, solid_bg_skip)) {
+                           record, qdata, quant_groups, &first_layer, solid_bg_skip, row_dup)) {
             goto motion_done;
         }
     }
 
     uint8_t fg_cache_layer = 255;
+    uint8_t *fg_cache_buf = NULL;
+    uint16_t fg_cache_base = 0;
+    uint16_t fg_cache_end = 0;
     uint8_t fg_row_bits[33];
-    if (resident != NULL) {
+    {
         bool has_layer0 = false;
         uint8_t fg_seen = 0;
         for (i = first_layer; i < record[1]; i++) {
@@ -556,15 +721,58 @@ bool ch5_motion_draw(uint8_t scene) {
         }
         if (has_layer0) fg_cache_layer = 255;
         if (fg_cache_layer != 255) {
-            ch5_band_invalidate();
-            memset(fg_row_bits, 0, sizeof(fg_row_bits));
+            if (resident != NULL) {
+                ch5_band_invalidate();
+                fg_cache_buf = resident;
+                fg_cache_base = 0;
+                fg_cache_end = 263;
+                memset(fg_row_bits, 0, sizeof(fg_row_bits));
+            } else {
+                /* Compact cache for just the active row span (~6-8 KB vs 30 KB),
+                 * skipped entirely if those rows are already raw in Flash (DMT2). */
+                int16_t ymin = 263, ymax = -1;
+                for (i = first_layer; i < record[1]; i++) {
+                    if (record[2 + i * 2] != fg_cache_layer) continue;
+                    unsigned lms = ch5_ticks_to_ms(clock() - layer_start[i]);
+                    ch5_motion_t pose = ch5_motion(lms, record[3 + i * 2], 286, 1050);
+                    if (!pose.alpha_q10) continue;
+                    motion_axis_map(ymap, 180, pose.y, pose.zoom_q10, 263);
+                    for (uint8_t k = 0; k < 180; k++) {
+                        if (ymap[k] >= 0) {
+                            if (ymap[k] < ymin) ymin = ymap[k];
+                            if (ymap[k] > ymax) ymax = ymap[k];
+                        }
+                    }
+                }
+                if (ymin <= ymax
+#ifdef __TICE__
+                    && !ch5_band_range_is_raw(fg_cache_layer, (uint16_t)ymin, (uint16_t)ymax)
+#endif
+                ) {
+                    if (ymin > 4) ymin -= 4; else ymin = 0;
+                    if (ymax + 5 < 263) ymax += 5; else ymax = 262;
+                    uint16_t span_rows = (uint16_t)(ymax - ymin + 1);
+                    fg_cache_alloc = malloc((size_t)span_rows * 72u);
+                    if (fg_cache_alloc) {
+                        fg_cache_buf = fg_cache_alloc;
+                        fg_cache_base = (uint16_t)ymin;
+                        fg_cache_end = (uint16_t)(ymax + 1);
+                        memset(fg_row_bits, 0, sizeof(fg_row_bits));
+                    } else {
+                        fg_cache_layer = 255;
+                    }
+                } else {
+                    fg_cache_layer = 255;
+                }
+            }
         }
     }
 
     for (i = first_layer; i < record[1]; i++) {
         if (!draw_motion_layer(record[2 + i * 2], record[3 + i * 2], i,
                                table, pages, xmap, ymap, qdata, quant_groups,
-                               fg_cache_layer, fg_row_bits)) {
+                               fg_cache_layer, fg_cache_buf, fg_cache_base, fg_cache_end,
+                               fg_row_bits, row_dup)) {
             goto motion_done;
         }
     }
@@ -572,6 +780,7 @@ bool ch5_motion_draw(uint8_t scene) {
     success = true;
 motion_done:
     ch5_band_end();
+    free(fg_cache_alloc);
     free(resident);
     resident = NULL;
     free(lookup_alloc);

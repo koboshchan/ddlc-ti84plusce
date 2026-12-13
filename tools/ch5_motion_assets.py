@@ -1,7 +1,9 @@
-"""Generate Chapter 5 motion-layer assets as independently ZX0-compressed 8-row bands.
+"""Generate Chapter 5 motion-layer assets as hybrid raw + ZX0 8-row bands (DMT2).
 
-Only touches the four Ch5 motion originals (s_kill_bg, s_kill_bg2, s_kill, s_kill2);
-global scenes, CG slots, and the external CG pack are unaffected.
+Active zoomed rows used during the Sayori death motion+noise scene are stored
+uncompressed for zero-copy Flash reads; out-of-window rows remain ZX0-compressed
+to stay comfortably inside the on-calc archive budget. Only touches the four Ch5
+motion originals (s_kill_bg, s_kill_bg2, s_kill, s_kill2).
 """
 
 from __future__ import annotations
@@ -105,36 +107,48 @@ def generate(
                     indexed[px_idx] = 255
             textures.append(bytes(indexed))
 
+            # Hybrid DMT2 format: store bands actively sampled during Scene 24
+            # (2x zoomed motion + noise) raw for zero-copy Flash row pointers,
+            # while ZX0-compressing out-of-window bands used only in Scenes 22-23.
+            #   bg_zoom (modes 3, 5): rows 26..116 -> bands 3..14 (raw_lo=3, raw_hi=15)
+            #   fg_zoom (modes 4, 6, 7): rows 8..98 -> bands 1..12 (raw_lo=1, raw_hi=13)
+            raw_lo, raw_hi = (3, 15) if idx < 2 else (1, 13)
             bands: list[bytes] = []
-            for y in range(0, im.height, 8):
-                band_bytes = bytes(indexed[y * im.width : min(y + 8, im.height) * im.width])
-                tmp_in.write_bytes(band_bytes)
-                subprocess.run(
-                    [
-                        str(convbin),
-                        "-i", str(tmp_in),
-                        "-j", "bin",
-                        "-c", "zx0",
-                        "-k", "bin",
-                        "-o", str(tmp_out),
-                    ],
-                    check=True,
-                    capture_output=True,
-                )
-                bands.append(tmp_out.read_bytes())
+            max_decoded = 0
+            band_count = (im.height + 7) // 8
+            for band_idx, row in enumerate(range(0, im.height, 8)):
+                rows = min(8, im.height - row)
+                raw = bytes(indexed[row * im.width : (row + rows) * im.width])
+                max_decoded = max(max_decoded, len(raw))
+                if raw_lo <= band_idx < raw_hi:
+                    bands.append(raw)
+                else:
+                    tmp_in.write_bytes(raw)
+                    subprocess.run(
+                        [
+                            str(convbin),
+                            "-i", str(tmp_in),
+                            "-j", "bin",
+                            "-c", "zx0",
+                            "-k", "bin",
+                            "-o", str(tmp_out),
+                        ],
+                        check=True,
+                        capture_output=True,
+                    )
+                    bands.append(tmp_out.read_bytes())
 
-            # u16 offsets relative to payload start; fixed max decoded band = 2560B.
-            header = struct.pack("<4sHHBB", b"DMT1", im.width, im.height, 8, len(bands))
-            start = len(header) + 2 * len(bands)
+            table_offset = 12 + 2 * band_count
+            cursor = table_offset
             offsets: list[int] = []
-            payload = bytearray()
-            for band in bands:
-                offsets.append(start + len(payload))
-                payload.extend(band)
+            for blob in bands:
+                offsets.append(cursor)
+                cursor += len(blob)
+            if cursor > 65503:
+                raise ValueError(f"DMOT{idx} exceeds TI AppVar payload cap ({cursor} bytes)")
 
-            data = header + struct.pack(f"<{len(offsets)}H", *offsets) + bytes(payload)
-            if len(data) > 65503:
-                raise ValueError(f"DMOT{idx} exceeds TI AppVar payload cap ({len(data)} bytes)")
+            header = struct.pack("<4sHHBBBB", b"DMT2", im.width, im.height, 8, band_count, raw_lo, raw_hi)
+            data = header + struct.pack(f"<{band_count}H", *offsets) + b"".join(bands)
 
             output.append(write_appvar(data, f"DMOT{idx}", appvar_dir))
             reports.append({
@@ -143,8 +157,10 @@ def generate(
                 "width": im.width,
                 "height": im.height,
                 "sha256": hashlib.sha256(data).hexdigest(),
-                "bands": len(bands),
-                "decoded_band_max": im.width * 8,
+                "bands": band_count,
+                "raw_bands": [raw_lo, raw_hi],
+                "decoded_band_max": max_decoded,
+                "format": "DMT2_HYBRID",
             })
 
     output.append(write_appvar(struct.pack("<256H", *rgb1555), "DMOTPAL", appvar_dir))
