@@ -43,3 +43,9 @@ TODO.md
 
 # --- OS ---
 .DS_Store
+
+# --- Local tooling / dev scratch ---
+cemu/
+.conda/
+build_log*.txt
+run_build.bat

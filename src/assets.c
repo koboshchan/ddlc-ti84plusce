@@ -1695,7 +1695,7 @@ const uint16_t *assets_scene_palette(uint8_t id)
                     return cg_palette_scratch;
                 }
             } else {
-                char name[9];
+                char name[12];
                 sprintf(name, "DCGPAL%u", appvar_idx);
                 uint8_t handle = ti_Open(name, "r");
                 if (handle) {

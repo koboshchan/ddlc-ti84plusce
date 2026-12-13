@@ -1,5 +1,6 @@
 """Tests for character transform flags (dip, leftin, instant, thide, lhide)."""
 
+import os
 import pickle
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ import compile_script
 import vnasm
 
 ROOT = Path(__file__).resolve().parent.parent
-DDLC_ZIP = Path("/Users/lucaszhang/Downloads/ddlc-win.zip")
+DDLC_ZIP = Path(os.environ.get("DDLC_ZIP", "ddlc-win.zip"))  # set DDLC_ZIP to your own copy
 
 
 class DummyResolver:

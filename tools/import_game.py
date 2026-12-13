@@ -601,12 +601,65 @@ def do_poem_words(raw_dir: Path) -> bytes | None:
     return bytes(out)
 
 
-def do_poem_texts(tools_dir: Path) -> bytes | None:
-    catalog_path = tools_dir / "poem_catalog.json"
-    if not catalog_path.is_file():
+# Declaration order of the Poem(...) instances in the game's poems.rpyc. The
+# engine indexes DPOEMT by this order, so it is fixed here; only variable names
+# live in the repo - the poem text itself is extracted from the user's own game
+# files at import time and is never committed.
+POEM_ORDER = (
+    "poem_s1", "poem_s2", "poem_s3",
+    "poem_n1", "poem_n2", "poem_n2b", "poem_n3", "poem_n3b", "poem_n23",
+    "poem_y1", "poem_y2", "poem_y3", "poem_y3b", "poem_y22", "poem_y23",
+    "poem_m1", "poem_m21", "poem_m2", "poem_m22", "poem_m3", "poem_m4",
+)
+
+
+def extract_poems(poems_rpyc: Path) -> list[dict]:
+    """Reads author/title/text for each POEM_ORDER entry out of poems.rpyc.
+
+    Text is taken from the script's literal source (escape sequences and line
+    continuations left unevaluated, plus a trailing newline) because that is the
+    form the engine's poem renderer consumes.
+    """
+    import re
+    import rpyc_ast
+
+    _, nodes = rpyc_ast.load_rpyc(poems_rpyc)
+    src = None
+    for node in rpyc_ast.flatten(nodes):
+        code = getattr(node, "code", None)
+        if code is None:
+            continue
+        text = rpyc_ast.pycode_source(code)
+        if text and "class Poem" in text:
+            src = text
+            break
+    if src is None:
+        raise CompileError(f"no Poem definitions found in {poems_rpyc}")
+
+    starts = list(re.finditer(r"^(poem_\w+)\s*=\s*Poem\(", src, re.M))
+    found: dict[str, dict] = {}
+    for i, m in enumerate(starts):
+        blk = src[m.end(): starts[i + 1].start() if i + 1 < len(starts) else len(src)]
+        a = re.search(r'author\s*=\s*"([^"]*)"', blk)
+        t = re.search(r'title\s*=\s*"([^"]*)"', blk)
+        x = re.search(r'text\s*=\s*"""(.*?)"""', blk, re.S)
+        if not (a and t and x):
+            raise CompileError(f"cannot parse {m.group(1)} in {poems_rpyc}")
+        body = x.group(1).replace("\r\n", "\n")
+        if body.startswith("\\\n"):  # `"""\` + newline: line continuation
+            body = body[2:]
+        found[m.group(1)] = {"author": a.group(1), "title": t.group(1), "text": body + "\n"}
+    missing = [n for n in POEM_ORDER if n not in found]
+    if missing:
+        raise CompileError(f"poems.rpyc is missing expected poems: {missing}")
+    return [found[n] for n in POEM_ORDER]
+
+
+def do_poem_texts(raw_dir: Path) -> bytes | None:
+    poems_rpyc = raw_dir / "poems.rpyc"
+    if not poems_rpyc.is_file():
         return None
-    with open(catalog_path, "r", encoding="utf-8") as f:
-        poems = json.load(f)
+    poems = extract_poems(poems_rpyc)
     count = len(poems)
     header_size = 2 + count * 2
     offset_table = []
@@ -703,7 +756,7 @@ def do_package(build_dir: Path, appvar_dir: Path, raw_dir: Path, manifest: dict,
     if poem_words is not None:
         packer.add_named("DPOEM", poem_words, contiguous=False)
 
-    poem_texts = do_poem_texts(Path(__file__).parent)
+    poem_texts = do_poem_texts(raw_dir)
     if poem_texts is not None:
         packer.add_named("DPOEMT", poem_texts, contiguous=True)
 
