@@ -1,58 +1,98 @@
 ![DDLC calculator icon](icon.png)
 
-**ddlc-ti84plusce**
+# ddlc-ti84plusce
 
-An unofficial Doki Doki Literature Club fan port for the TI-84 Plus CE. The C/eZ80 engine handles dialogue, choices, save/load, poems and visual effects; the Python pipeline converts your local game copy into calculator AppVars.
+An unofficial **Doki Doki Literature Club** fan port for the **TI-84 Plus CE**.
+
+The engine runs dialogue, choices, poems and visual effects in C and eZ80 assembly. A Python pipeline converts the scripts and artwork from your own copy of the game into calculator AppVars.
 
 > [!IMPORTANT]
-> Bring your own legally obtained DDLC game files. Game assets and calculator ROMs are not distributed here. Emulation requires your own ROM.
+> You need a legally obtained copy of the original DDLC. Game assets and calculator ROMs are not included. Emulation requires your own ROM.
 
-**Build a playable bundle**
+## What's implemented
 
-Install the [CE C/C++ toolchain](https://github.com/CE-Programming/toolchain) and Python 3 with venv support. The pipeline uses `convimg`, `convfont` and `convbin` from CEdev, plus the dependencies in [tools/requirements.txt](tools/requirements.txt).
+- Typewriter dialogue, player-name substitution and branching choices.
+- Six save slots, plus persistent story progress across New Game.
+- The poem minigame and scrollable poem viewer.
+- Character animation, layered CGs, transitions and procedural glitch effects.
+- Chunked scripts and compressed graphics to fit calculator memory.
+- Optional full-resolution CG streaming from a FAT32 USB drive.
+- Developer diagnostics, chapter jumps and a performance overlay.
+
+This is a custom engine, not a Ren'Py runtime. Importing every script does not establish complete gameplay compatibility. Host tests, emulator checks and physical-calculator testing cover different things; see [verification notes](docs/OPTIMIZATION-VERIFICATION.md) for documented checks and limits.
+
+## Build a playable bundle
+
+Install the [CE C/C++ toolchain](https://github.com/CE-Programming/toolchain), Python 3 with venv support, and Make. The build uses `cedev-config`, `convbin`, `convimg` and `convfont` from CEdev.
+
+The following commands use a POSIX shell. Adjust the CEdev location if you installed it elsewhere.
 
 ```sh
 git clone https://github.com/koboshchan/ddlc-ti84plusce.git
 cd ddlc-ti84plusce
-python3 -m venv .venv
-.venv/bin/pip install -r tools/requirements.txt
-export PATH="$HOME/CEdev/bin:$(pwd)/.venv/bin:$PATH"
 
-make bundle GAME_DIR=/path/to/DDLC-1.1.1-pc/game IMPORT_FLAGS=--files=all
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r tools/requirements.txt
+export PATH="$HOME/CEdev/bin:$PATH"
+
+make bundle GAME_DIR="/path/to/DDLC-1.1.1-pc/game" IMPORT_FLAGS="--files=all"
 ```
 
-Use the original game's `game` directory. `--files=all` selects all supported script files; omitting it builds only the default `script,script-ch0` selection. `--files=act1` selects chapters 0 through 4. Script selection is not a claim of complete gameplay compatibility.
+Point `GAME_DIR` at the original game's `game` directory. The importer extracts its archives, compiles scripts and converts images and fonts before packaging the engine with the assets.
 
-The output is `build/DDLC.b84`, with individual transfer files in `build/transfer_files/` and the optional external CG pack in `build/cgpack/`. The bundler checks variable sizes and the uncompressed archive budget. The compressed bundle's file size is not its on-calculator storage requirement.
+Choose the script selection through `IMPORT_FLAGS`.
 
-`make` alone builds `bin/DDLC.8xp` and its split code AppVars, but not the game assets. That program alone is not a playable installation.
+| Selection | Imported scripts |
+| --- | --- |
+| No `--files` flag | `script` and `script-ch0` |
+| `--files=act1` | Chapters 0 through 4 and supporting scripts |
+| `--files=all` | All script files found by the importer |
 
-**Install and launch**
+The build produces these outputs.
 
-Transfer `build/DDLC.b84` to the calculator or CEmu, then transfer the CE C libraries (`clibs.8xg`) and the arTIfiCE jailbreak launcher. Run program `A`, then choose `DDLC`.
+| Path | Contents |
+| --- | --- |
+| `build/DDLC.b84` | Transfer bundle containing the program and converted AppVars |
+| `build/transfer_files/` | Individual files from the bundle |
+| `build/cgpack/` | Optional external full-resolution CG pack |
+| `bin/DDLC.8xp` | Engine program |
 
-Keep the bundle together. When the engine is built with `DEBUG_MENU=1` or `PERF_OVERLAY=1` (exceeding 64 KB), `DDLC0` and `DDLC1` are required executable code AppVars, not optional assets. If your transfer tool cannot read the bundle, transfer every file from `build/transfer_files/` instead.
+`make` alone builds the engine and any required split code AppVars. It does not import the game assets, so the program alone is not a playable installation.
 
-> [!TIP]
-> For a clean emulator test, reset RAM and reload your own ROM before sending the bundle, libraries and launcher. Missing assets or a code-part mismatch should be fixed by resending the complete matching build, not just `DDLC.8xp`.
+> [!NOTE]
+> The bundler checks variable sizes and uncompressed on-calculator archive usage. The compressed `.b84` size is not the storage required on the calculator. Leave room for libraries, saves and other programs.
 
-**Controls**
+## Install and launch
 
-Press `2nd` or `enter` to advance text and confirm; use `up` and `down` to select menu options. `mode` opens the pause menu or cancels a submenu, and `clear` quits.
+Transfer `build/DDLC.b84`, the CE C libraries (`clibs.8xg`) and the arTIfiCE launcher to the calculator or CEmu. Run program `A`, then select `DDLC`.
 
-On first launch, enter your name with the keypad's printed ALPHA letter labels. `del` erases and `enter` confirms.
+If your transfer tool cannot open the bundle, send every file in `build/transfer_files/` instead. Keep files from the same build together. When present, `DDLC0` and `DDLC1` are executable code AppVars required by the split loader.
 
-**Optional USB CG pack**
+For a clean emulator test, reset RAM and reload your own ROM before transferring the bundle, libraries and launcher. If assets are missing or the loader reports mismatched code parts, resend the complete matching build.
 
-Copy the contents of `build/cgpack/` into a `/DDLC/` folder on a FAT32 USB drive, then connect it with a compatible USB-OTG adapter. The pack must come from the same bundle build. Without a matching pack, the engine uses the built-in half-resolution CGs.
+Saves refer to positions in the compiled scripts. Reimporting with a different script selection changes that layout and invalidates old saves. Back up saves before replacing a build.
 
-Physical USB attachment and hotplug have not been verified in the documented emulator checks. See [the format documentation](docs/FORMAT.md#external-full-res-cg-pack) for the layout and matching rules.
+### Controls
 
-**Development and tests**
+| Key | Action |
+| --- | --- |
+| `2nd` or `enter` | Advance dialogue or confirm |
+| `up` / `down` | Select menu items |
+| `mode` | Open the pause menu or cancel a submenu |
+| `clear` | Quit |
 
-When compiled with `DEBUG_MENU=1` (or `PERF_OVERLAY=1`), enter `up up down down left left right right` at the title screen or during play to open the debug menu. It includes rendering tests, animation previews, assembly diagnostics and in-game chapter jumps. Save-erasure and character-state controls change game data; use a separate test save.
+On first launch, enter a name using the keypad's printed ALPHA letter labels. `del` erases and `enter` confirms.
 
-The performance overlay is not part of `main` at present. Experimental performance builds on the development branch add a debug-menu toggle when compiled with `DDLC_PERF_OVERLAY`.
+## Optional USB CG pack
+
+Copy the contents of `build/cgpack/` into `/DDLC/` on a FAT32 USB drive and connect it through a compatible USB-OTG adapter. Use the pack from the same bundle build. Without a matching pack, the engine falls back to built-in half-resolution CGs.
+
+Physical USB attachment, mounting and hotplug remain unverified in the documented emulator checks. See the [external CG pack format](docs/FORMAT.md#external-full-res-cg-pack) for file layout and build matching.
+
+## Development
+
+`src/` contains the VM, rendering, input, saves and USB reader. `tools/` contains the asset importer, script compiler, converters and packaging tools. Imported assets and build outputs stay in gitignored directories.
 
 With the Python environment active and a host C compiler installed, run the regression suite with
 
@@ -60,8 +100,34 @@ With the Python environment active and a host C compiler installed, run the regr
 python -m unittest discover -s tests -v
 ```
 
-Host tests do not establish calculator timing or hardware compatibility. See [optimization verification](docs/OPTIMIZATION-VERIFICATION.md), [assembly tests](tools/asm_tests/README.md) and [asset/bytecode formats](docs/FORMAT.md) for the separate target checks and engine internals.
+Some tests require extracted game scripts or local tools in addition to the Python dependencies. A fresh clone without those inputs cannot run every check.
 
-**License and credits**
+The VM and text layer can also be compiled for the host without a calculator.
 
-Original engine code, tools and build files are covered by the [MIT License and IP disclaimer](LICENSE). Doki Doki Literature Club and its assets belong to Team Salvato; obtain them separately and follow [Team Salvato's IP Guidelines](https://teamsalvato.com). This is a non-commercial fan work, not affiliated with or endorsed by Team Salvato.
+```sh
+make -C tools/host_sim
+./tools/host_sim/build/vnsim --trace
+```
+
+### Debug and performance builds
+
+Build with `DEBUG_MENU=1` for diagnostics, or `PERF_OVERLAY=1` for diagnostics plus the performance overlay. Clean before changing build flags.
+
+```sh
+make clean
+make bundle GAME_DIR="/path/to/DDLC-1.1.1-pc/game" IMPORT_FLAGS="--files=all" PERF_OVERLAY=1
+```
+
+At the title screen or during play, press `up up down down left left right right` to open the debug menu. The performance overlay starts off and can be enabled there. With the overlay enabled, `graph` switches its page.
+
+`make ddebug` builds a separate `build/DDEBUG.8xv` diagnostic engine, with performance support by default. The split loader automatically loads it when present. Remove that AppVar to return to the normal bundled engine.
+
+Debug actions can erase saves or change character state. Use a separate test save.
+
+Further documentation is in [developer tools](tools/README.md), [asset and bytecode formats](docs/FORMAT.md), [performance measurements](docs/PERF-OVERLAY.md) and [on-target assembly tests](tools/asm_tests/README.md).
+
+## License and credits
+
+Original engine code, tools and build files are licensed under [MIT](LICENSE). The [IP notice](NOTICE) covers the separate status of DDLC assets.
+
+Doki Doki Literature Club and its assets belong to Team Salvato. Obtain the game separately and follow [Team Salvato's IP Guidelines](https://teamsalvato.com). This is a non-commercial fan work, not affiliated with or endorsed by Team Salvato.
