@@ -998,6 +998,8 @@ static bool    box_last_edited;
 static bool    box_last_had_speaker;
 static char    box_last_speaker[24];
 static size_t  box_last_visible;
+static int     box_last_text_y;   /* y of the first text line in the painted box */
+static bool    box_incr_ok;       /* one-shot grant from render_box_allow_incremental() */
 
 static __attribute__((noinline)) void mark_dirty_y(int y0, int y1);
 static __attribute__((noinline)) bool draw_namebox_art(const char *speaker);
@@ -1466,11 +1468,107 @@ static __attribute__((noinline)) bool draw_namebox_art(const char *speaker)
     return true;
 }
 
+void render_box_allow_incremental(bool allow)
+{
+    box_incr_ok = allow;
+}
+
+#ifdef DDLC_VERIFY_INCR
+/* Self-check build (-DDDLC_VERIFY_INCR): after every incremental append, repaint
+ * the whole box the normal way and compare. Counters are plain globals so a
+ * test harness can read them straight out of emulator RAM via the link map. */
+__attribute__((used)) volatile uint24_t ddlc_vi_checks;   /* appends compared   */
+__attribute__((used)) volatile uint24_t ddlc_vi_fail;     /* appends that differed */
+__attribute__((used)) volatile uint24_t ddlc_vi_skip;     /* no scratch RAM, not compared */
+__attribute__((used)) volatile uint24_t ddlc_vi_first;    /* first mismatch: y*320+x of the first bad pixel */
+__attribute__((used)) volatile uint24_t ddlc_vi_bytes;    /* total differing bytes */
+
+void render_box(const vn_scene_t *scene, const char *speaker,
+                const char *text, size_t visible);
+
+static __attribute__((noinline)) void verify_incr(const vn_scene_t *scene,
+                                                  const char *speaker,
+                                                  const char *text, size_t visible)
+{
+    static uint8_t *snap;
+    const int top = BOX_Y - NAMEBOX_H + 4;
+    const size_t n = (size_t)(SCREEN_H - top) * SCREEN_W;
+    if (!snap) {
+        snap = malloc(n);
+    }
+    if (!snap) {
+        ddlc_vi_skip++;
+        return;
+    }
+    uint8_t *rows = (uint8_t *)gfx_vbuffer + (size_t)top * SCREEN_W;
+    memcpy(snap, rows, n);
+    box_valid = false;                 /* force the full repaint path */
+    render_box(scene, speaker, text, visible);
+    size_t bad = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (snap[i] != rows[i]) {
+            if (bad == 0 && ddlc_vi_fail == 0) {
+                ddlc_vi_first = (uint24_t)(((size_t)top * SCREEN_W) + i);
+            }
+            bad++;
+        }
+    }
+    ddlc_vi_checks++;
+    if (bad) {
+        ddlc_vi_fail++;
+        ddlc_vi_bytes += (uint24_t)bad;
+    }
+}
+#endif
+
+/* Typewriter fast path: paint only glyphs revealed since the last frame.
+ *
+ * A full repaint draws, per line, every outline glyph and then every fill
+ * glyph, so a fill pixel always beats a neighbouring outline pixel. Appending
+ * keeps that result as long as the one thing a new glyph's outline can undo is
+ * restored: the outline mask extends one pixel left of the new glyph, i.e. into
+ * the last column of the previous glyph's fill, so that single glyph's fill is
+ * repainted afterwards. Line starts, wrapping and per-glyph advances come from
+ * the same measure()/text_clamp() the full path uses, so the cursor lands where
+ * a whole-string draw would put it. */
+static __attribute__((noinline)) void render_box_append(const text_layout_t *full,
+                                                       size_t from, size_t to)
+{
+    text_layout_t before, after;
+    text_clamp(&before, full, from);
+    text_clamp(&after, full, to);
+
+    set_font(FONT_DEFAULT);
+    const int pad = 6;
+    const int font_h = (int)fontlib_GetCurrentFontHeight();
+    int y = box_last_text_y;
+
+    for (uint8_t i = 0; i < after.count; i++, y += 10) {
+        const size_t done = (i < before.count) ? before.lines[i].len : 0;
+        const size_t now  = after.lines[i].len;
+        if (now <= done) {
+            continue;
+        }
+        const char *s = after.lines[i].start;
+        const int x = pad + (done ? (int)measure(NULL, s, done) : 0);
+
+        print_slice_outlined(s + done, now - done, x, y, COL_WHITE, COL_BLACK);
+        if (done) {
+            const int px = x - (int)measure(NULL, s + done - 1, 1);
+            fontlib_SetForegroundColor(COL_WHITE);
+            print_slice(s + done - 1, 1, px, y);
+        }
+        mark_dirty_y(y - 1, y + font_h + 1);
+    }
+}
+
 void render_box(const vn_scene_t *scene, const char *speaker,
                 const char *text, size_t visible)
 {
     perf_overlay_frame_start();
     static bool had_namebox;
+    const bool incr_ok = box_incr_ok;
+    box_incr_ok = false;
     bool cur_hidden = scene->window_hidden || text == NULL || text[0] == '\0';
 
     /* Restore scene before filling the textbox: motion uses its lower rows
@@ -1537,6 +1635,23 @@ void render_box(const vn_scene_t *scene, const char *speaker,
         return;
     }
 
+    /* Same box, same speaker, same text, more of it revealed: the draw buffer
+     * still holds the previous frame (box_valid), so only add the new glyphs. */
+    if (incr_ok && text_same && box_valid && !box_last_hidden &&
+        !box_namebox_dirty && !fake_skip &&
+        !scene->text_edited && !box_last_edited &&
+        eff_visible > box_last_visible &&
+        ((speaker != NULL) == box_last_had_speaker) &&
+        (speaker == NULL || strcmp(speaker, box_last_speaker) == 0)) {
+        render_box_append(&cached_full, box_last_visible, eff_visible);
+        box_last_visible = eff_visible;
+        perf_overlay_stage_end(PERF_STAGE_BOX);
+#ifdef DDLC_VERIFY_INCR
+        verify_incr(scene, speaker, text, visible);
+#endif
+        return;
+    }
+
     if (assets_draw_box(false, (uint8_t *)gfx_vbuffer + BOX_Y * SCREEN_W)) {
         /* Already copied directly from archive. */
     } else {
@@ -1562,6 +1677,8 @@ void render_box(const vn_scene_t *scene, const char *speaker,
         }
         had_namebox = true;
     }
+
+    box_last_text_y = y;
 
     text_layout_t shown;
     if (visible >= cached_full.total) {
@@ -2315,6 +2432,16 @@ void render_timed_fx_tick(const vn_scene_t *scene)
     static bool     fx_pal_active;
 
     if (!scene) {
+        return;
+    }
+
+    /* Idle fast path. Called every idle-loop iteration; with no effect running
+     * and nothing to undo, the only work below is the clock->ms conversion
+     * (software 32-bit multiplies on the eZ80), so skip it. */
+    if (scene->timed_fx == VN_EFFECT_NONE && last_mode == VN_EFFECT_NONE &&
+        scene->timed_fx_seq == last_seq &&
+        !timed_fx_inverted && !fx_pal_active && !room_mask_applied &&
+        !(scene->overlay_fx_mask & VN_OVL_ROOM_MASK)) {
         return;
     }
 

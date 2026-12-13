@@ -38,6 +38,14 @@
 /* Characters revealed per frame by the typewriter. */
 #define TYPE_SPEED 4
 
+/* Typewriter rate per cps_step unit, in characters per second. The default
+ * TYPE_SPEED of 4 gives 148 chars/s. The old frame-driven reveal ran anywhere
+ * from ~105 chars/s (long lines, ~38 ms frames) to ~155 chars/s (short lines,
+ * ~26 ms frames), because its speed was whatever the redraw cost happened to
+ * be; this is a fixed rate near the fast end, so no line reveals slower than
+ * before. */
+#define TYPE_CPS_PER_STEP 37UL
+
 /* Not static: src/poem.c's own input loop (a self-contained screen, like the
  * ones in this file, but living separately given how much word-bank state it
  * owns) sets this directly on Clear, the same way every screen here does, so
@@ -1878,6 +1886,10 @@ static void present_say_frame(vn_vm_t *vm, const vn_scene_t *scene, size_t visib
         noise_tick(vm, scene, visible);
         perf_overlay_frame_start();
         render_scene_lazy(scene);
+        /* Nothing but render_box() touches the box rows on this path, so a
+         * growing prefix can be appended rather than repainted. Not granted on
+         * the noise path above, where the effect owns the whole frame. */
+        render_box_allow_incremental(true);
         draw_dialogue_box(vm, scene, visible);
         render_present_box(scene);
     }
@@ -1902,6 +1914,10 @@ static void host_say(void *ctx, const vn_scene_t *scene)
     /* Typewriter reveal: interruptible on normal lines, but locked on {nw}
      * beats and whenever config.allow_skipping / config.skipping is False. */
     size_t visible = fast_len <= len ? fast_len : len;
+    const size_t reveal_base = visible;
+    const clock_t reveal_t0 = clock();
+    (void)reveal_base;
+    (void)reveal_t0;
     if (visible > 0 && visible == len && !quit_requested) {
         present_say_frame(vm, scene, SIZE_MAX);
         gfx_Wait();
@@ -1914,13 +1930,48 @@ static void host_say(void *ctx, const vn_scene_t *scene)
             break;
         }
 
+#ifdef DDLC_TYPE_FRAME_STEP
+        /* Legacy pacing (cps_step characters per presented frame); kept so a
+         * build can be compared frame-for-frame against older ones. */
         visible += cps_step;
         if (visible > len) {
             visible = len;
         }
+#else
+        /* Reveal by elapsed time, not by frame count, so the speed no longer
+         * depends on how long a frame takes to draw. TYPE_CPS_PER_STEP chars/s
+         * per cps_step unit (default 4 -> 120 chars/s, the old average).
+         * chars = ticks * rate / CLOCKS_PER_SEC as a shift: no divide. The tick
+         * count is capped so the 32-bit product cannot wrap. */
+        uint32_t ticks = (uint32_t)(clock() - reveal_t0);
+        size_t target;
+        if (ticks >= (1UL << 20)) {
+            target = len;
+        } else {
+            uint32_t rate = (uint32_t)cps_step * TYPE_CPS_PER_STEP;
+            if (rate > 4095UL) {
+                rate = 4095UL;
+            }
+            target = reveal_base + (size_t)((ticks * rate) >> 15);
+            if (target > len) {
+                target = len;
+            }
+        }
+        if (target <= visible) {
+            continue; /* nothing new to show yet: skip the redraw entirely */
+        }
+        visible = target;
+#endif
 
         present_say_frame(vm, scene, visible);
         gfx_Wait();
+#ifdef DDLC_TYPE_FRAME_STEP
+        /* Verification builds only: with the cheap incremental redraw a frame
+         * no longer takes long enough to pace this legacy per-frame reveal, so
+         * give every presented frame a guaranteed on-screen time. That keeps
+         * frame-by-frame comparisons against older builds deterministic. */
+        msleep(24);
+#endif
     }
 
     if (wait_ms > 0 && !quit_requested) {

@@ -142,6 +142,16 @@ bool render_scene_is_settled(uint8_t bg_id);
 void render_box(const vn_scene_t *scene, const char *speaker,
                 const char *text, size_t visible);
 
+/** One-shot permission for the *next* render_box() call to append only the
+ *  newly revealed typewriter glyphs instead of repainting the whole box.
+ *  The permission is consumed by that call whether or not it is used, and
+ *  render_box() still falls back to a full repaint whenever the box is not
+ *  known to hold exactly the previous frame (scene redrawn, text/speaker
+ *  changed, namebox dirty, edited text, ...). Callers must only grant it when
+ *  nothing but render_box() has touched the box rows since the last call --
+ *  i.e. not on the full-screen noise path. */
+void render_box_allow_incremental(bool allow);
+
 #ifdef DDLC_DEBUG_MENU
 /** Debug menu's dialogue text-render test -- see its own doc comment in
  * render.c. Draws only; caller handles input/present, same as render_text
